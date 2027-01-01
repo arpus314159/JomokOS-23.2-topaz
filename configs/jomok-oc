@@ -1,0 +1,716 @@
+#!/system/bin/sh
+# JomokOS Unified Performance, Overclock, Desktop & System Controller
+# Device: Redmi Note 12 4G NFC (topaz / SM6225-AD)
+# Aliases: jomok-oc, jomok-ctl, jomok-desktop, jomok-deskcast
+
+CMD="${1:-status}"
+[ $# -gt 0 ] && shift
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "Error: '$1' membutuhkan akses root (jalankan: su -c 'jomok-oc $1 ...')" >&2
+        exit 1
+    fi
+}
+
+lineage_set() {
+    TBL="$1"
+    KEY="$2"
+    VAL="$3"
+    content call --uri "content://lineagesettings/${TBL}" --method "PUT_${TBL}" --arg "$KEY" --extra "value:s:${VAL}" >/dev/null 2>&1 || true
+}
+
+lineage_get() {
+    TBL="$1"
+    KEY="$2"
+    content call --uri "content://lineagesettings/${TBL}" --method "GET_${TBL}" --arg "$KEY" 2>/dev/null || true
+}
+
+pick_max_at_or_below() {
+    AVAIL="$1"
+    CAP="$2"
+    BEST=""
+    for f in $AVAIL; do
+        if [ "$f" -le "$CAP" ] 2>/dev/null; then
+            if [ -z "$BEST" ] || [ "$f" -gt "$BEST" ]; then
+                BEST="$f"
+            fi
+        fi
+    done
+    echo "$BEST"
+}
+
+get_pkg_uid() {
+    PKG="$1"
+    UID_VAL="$(pm list packages -U "$PKG" 2>/dev/null | awk -F'uid:' '{print $2}' | awk '{print $1}' | head -n1)"
+    if [ -z "$UID_VAL" ]; then
+        UID_VAL="$(dumpsys package "$PKG" 2>/dev/null | awk -F= '/userId=/{print $2; exit}' | tr -dc '0-9')"
+    fi
+    echo "$UID_VAL"
+}
+
+find_dc_node() {
+    for p in /sys/class/drm/card0-DSI-1/dc_mode /sys/class/drm/*/dc_mode /sys/devices/platform/soc/*/drm/card0/card0-DSI-1/dc_mode; do
+        [ -e "$p" ] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+
+find_backlight_node() {
+    for p in /sys/class/backlight/*/brightness; do
+        [ -e "$p" ] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+
+show_status() {
+    echo "=== JomokOS 23.2 System & Overclock Status ==="
+    for p in 0 4; do
+        POL="/sys/devices/system/cpu/cpufreq/policy${p}"
+        if [ -d "$POL" ]; then
+            MIN=$(cat "$POL/scaling_min_freq" 2>/dev/null)
+            CUR=$(cat "$POL/scaling_cur_freq" 2>/dev/null)
+            MAX=$(cat "$POL/scaling_max_freq" 2>/dev/null)
+            GOV=$(cat "$POL/scaling_governor" 2>/dev/null)
+            echo "CPU policy${p}  : cur=${CUR}kHz min=${MIN}kHz max=${MAX}kHz gov=${GOV}"
+        fi
+    done
+    if [ -d /sys/class/kgsl/kgsl-3d0 ]; then
+        G_CUR=$(cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null)
+        G_MAX=$(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null)
+        G_MIN_LVL=$(cat /sys/class/kgsl/kgsl-3d0/min_pwrlevel 2>/dev/null)
+        G_AVAIL=$(cat /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null)
+        echo "GPU Adreno 610: cur=${G_CUR}Hz max=${G_MAX}Hz min_pwrlevel=${G_MIN_LVL}"
+        echo "GPU Available : ${G_AVAIL}"
+    fi
+    [ -f /sys/devices/system/cpu/cpu4/core_ctl/min_cpus ] && echo "Gold min_cpus : $(cat /sys/devices/system/cpu/cpu4/core_ctl/min_cpus)"
+    [ -f /sys/devices/virtual/thermal/thermal_message/sconfig ] && echo "Thermal sconfig: $(cat /sys/devices/virtual/thermal/thermal_message/sconfig)"
+    [ -f /sys/block/zram0/comp_algorithm ] && echo "ZRAM algo     : $(cat /sys/block/zram0/comp_algorithm 2>/dev/null) (size=$(cat /sys/block/zram0/disksize 2>/dev/null))"
+    if [ -d /sys/class/power_supply/battery ]; then
+        CAP=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
+        TMP=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)
+        STS=$(cat /sys/class/power_supply/battery/status 2>/dev/null)
+        echo "Battery       : ${CAP}% temp=${TMP} (0.1C) status=${STS}"
+    fi
+    echo "HWUI Renderer : $(getprop debug.hwui.renderer) (ro.hwui.use_vulkan=$(getprop ro.hwui.use_vulkan))"
+    echo "Freeform/Desk : $(settings get global enable_freeform_support 2>/dev/null)"
+}
+
+apply_profile() {
+    TARGET="$1"
+    require_root "$TARGET"
+
+    S_AVAIL=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies 2>/dev/null)
+    G_AVAIL=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_available_frequencies 2>/dev/null)
+    S_MAX=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null)
+    G_MAX=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>/dev/null)
+    GPU_FREQS=$(cat /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null | tr ' ' '\n' | sort -nr | tr '\n' ' ')
+    GPU_TOP=$(echo "$GPU_FREQS" | awk '{print $1}')
+    GPU_SAFE=$(pick_max_at_or_below "$GPU_FREQS" 1115000000)
+    GPU_MID=$(pick_max_at_or_below "$GPU_FREQS" 650000000)
+
+    case "$TARGET" in
+        stock)
+            echo 691200 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+            echo 1056000 > /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 2>/dev/null || true
+            echo 500 > /sys/devices/system/cpu/cpufreq/policy0/walt/up_rate_limit_us 2>/dev/null || true
+            echo 500 > /sys/devices/system/cpu/cpufreq/policy4/walt/up_rate_limit_us 2>/dev/null || true
+            echo 75 > /sys/devices/system/cpu/cpufreq/policy0/walt/hispeed_load 2>/dev/null || true
+            echo 75 > /sys/devices/system/cpu/cpufreq/policy4/walt/hispeed_load 2>/dev/null || true
+            echo 2 > /sys/devices/system/cpu/cpu4/core_ctl/min_cpus 2>/dev/null || true
+            echo 71 > /proc/sys/walt/sched_upmigrate 2>/dev/null || true
+            echo 65 > /proc/sys/walt/sched_downmigrate 2>/dev/null || true
+            echo 0 > /proc/sys/walt/sched_boost 2>/dev/null || true
+            echo 0-2 > /dev/cpuset/background/cpus 2>/dev/null || true
+            echo 0-3 > /dev/cpuset/system-background/cpus 2>/dev/null || true
+            echo 0-7 > /dev/cpuset/top-app/cpus 2>/dev/null || true
+            [ -n "$GPU_SAFE" ] && echo "$GPU_SAFE" > /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null || true
+            echo 0 > /sys/class/kgsl/kgsl-3d0/devfreq/min_freq 2>/dev/null || true
+            echo 1 > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null || true
+            echo 18 > /sys/devices/virtual/thermal/thermal_message/sconfig 2>/dev/null || true
+            setprop persist.jomok.oc_mode stock 2>/dev/null || true
+            echo "Applied mode: STOCK (Balanced)"
+            ;;
+        oc)
+            echo 691200 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+            echo 1056000 > /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 2>/dev/null || true
+            echo "$S_MAX" > /sys/devices/system/cpu/cpufreq/policy0/walt/hispeed_freq 2>/dev/null || true
+            echo "$G_MAX" > /sys/devices/system/cpu/cpufreq/policy4/walt/hispeed_freq 2>/dev/null || true
+            echo 500 > /sys/devices/system/cpu/cpufreq/policy0/walt/up_rate_limit_us 2>/dev/null || true
+            echo 500 > /sys/devices/system/cpu/cpufreq/policy4/walt/up_rate_limit_us 2>/dev/null || true
+            echo 75 > /sys/devices/system/cpu/cpufreq/policy0/walt/hispeed_load 2>/dev/null || true
+            echo 75 > /sys/devices/system/cpu/cpufreq/policy4/walt/hispeed_load 2>/dev/null || true
+            echo 2 > /sys/devices/system/cpu/cpu4/core_ctl/min_cpus 2>/dev/null || true
+            echo 58 > /proc/sys/walt/sched_upmigrate 2>/dev/null || true
+            echo 42 > /proc/sys/walt/sched_downmigrate 2>/dev/null || true
+            echo 0 > /proc/sys/walt/sched_boost 2>/dev/null || true
+            echo 0-2 > /dev/cpuset/background/cpus 2>/dev/null || true
+            echo 0-7 > /dev/cpuset/top-app/cpus 2>/dev/null || true
+            echo 0 > /sys/class/kgsl/kgsl-3d0/min_pwrlevel 2>/dev/null || true
+            [ -n "$GPU_TOP" ] && echo "$GPU_TOP" > /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null || true
+            echo 0 > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null || true
+            echo 100 > /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null || true
+            for ddrbw in /sys/devices/system/cpu/bus_dcvs/DDR/*bwmon-ddr /sys/devices/system/cpu/bus_dcvs/LLCC/*bwmon*; do
+                [ -d "$ddrbw" ] || continue
+                [ -f "$ddrbw/up_scale" ] && echo 350 > "$ddrbw/up_scale" 2>/dev/null || true
+                [ -f "$ddrbw/idle_mbps" ] && echo 2000 > "$ddrbw/idle_mbps" 2>/dev/null || true
+            done
+            echo 18 > /sys/devices/virtual/thermal/thermal_message/sconfig 2>/dev/null || true
+            setprop persist.jomok.oc_mode oc 2>/dev/null || true
+            echo "Applied mode: OC (GPU unlocked up to ${GPU_TOP}Hz + WALT Overclock)"
+            ;;
+        extreme)
+            S_FLOOR=$(pick_max_at_or_below "$S_AVAIL" 1516800)
+            G_FLOOR=$(pick_max_at_or_below "$G_AVAIL" 1804800)
+            [ -n "$S_FLOOR" ] && echo "$S_FLOOR" > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+            [ -n "$G_FLOOR" ] && echo "$G_FLOOR" > /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 2>/dev/null || true
+            echo "$S_MAX" > /sys/devices/system/cpu/cpufreq/policy0/walt/hispeed_freq 2>/dev/null || true
+            echo "$G_MAX" > /sys/devices/system/cpu/cpufreq/policy4/walt/hispeed_freq 2>/dev/null || true
+            echo 500 > /sys/devices/system/cpu/cpufreq/policy0/walt/up_rate_limit_us 2>/dev/null || true
+            echo 500 > /sys/devices/system/cpu/cpufreq/policy4/walt/up_rate_limit_us 2>/dev/null || true
+            echo 4 > /sys/devices/system/cpu/cpu4/core_ctl/min_cpus 2>/dev/null || true
+            echo 45 > /proc/sys/walt/sched_upmigrate 2>/dev/null || true
+            echo 30 > /proc/sys/walt/sched_downmigrate 2>/dev/null || true
+            echo 1 > /proc/sys/walt/sched_boost 2>/dev/null || true
+            echo 0-1 > /dev/cpuset/background/cpus 2>/dev/null || true
+            echo 0-2 > /dev/cpuset/system-background/cpus 2>/dev/null || true
+            echo 4-7 > /dev/cpuset/top-app/cpus 2>/dev/null || true
+            echo 0 > /sys/class/kgsl/kgsl-3d0/min_pwrlevel 2>/dev/null || true
+            echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+            [ -n "$GPU_TOP" ] && echo "$GPU_TOP" > /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null || true
+            [ -n "$GPU_MID" ] && echo "$GPU_MID" > /sys/class/kgsl/kgsl-3d0/devfreq/min_freq 2>/dev/null || true
+            echo 0 > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null || true
+            echo 200 > /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null || true
+            for ddrbw in /sys/devices/system/cpu/bus_dcvs/DDR/*bwmon-ddr /sys/devices/system/cpu/bus_dcvs/LLCC/*bwmon* /sys/devices/system/cpu/bus_dcvs/L3/*bwmon*; do
+                [ -d "$ddrbw" ] || continue
+                [ -f "$ddrbw/up_scale" ] && echo 500 > "$ddrbw/up_scale" 2>/dev/null || true
+                [ -f "$ddrbw/idle_mbps" ] && echo 3500 > "$ddrbw/idle_mbps" 2>/dev/null || true
+                [ -f "$ddrbw/hw_max_freq" ] && [ -f "$ddrbw/min_freq" ] && cat "$ddrbw/hw_max_freq" > "$ddrbw/min_freq" 2>/dev/null || true
+            done
+            echo 18 > /sys/devices/virtual/thermal/thermal_message/sconfig 2>/dev/null || true
+            setprop persist.jomok.oc_mode extreme 2>/dev/null || true
+            echo "Applied mode: EXTREME (Gold cores isolated, CPU/GPU/DDR/LLCC boosted)"
+            ;;
+    esac
+}
+
+ensure_netlock_chain() {
+    for ipt in iptables ip6tables; do
+        "$ipt" -w -N JOMOK_NETLOCK 2>/dev/null || true
+        "$ipt" -w -C OUTPUT -j JOMOK_NETLOCK 2>/dev/null || "$ipt" -w -I OUTPUT 1 -j JOMOK_NETLOCK
+    done
+}
+
+cmd_netlock() {
+    SUB="${1:-status}"
+    PKG="$2"
+    case "$SUB" in
+        status)
+            require_root "netlock status"
+            iptables -w -L JOMOK_NETLOCK -n -v 2>/dev/null || echo "JOMOK_NETLOCK: inactive"
+            ;;
+        reset)
+            require_root "netlock reset"
+            for ipt in iptables ip6tables; do
+                "$ipt" -w -D OUTPUT -j JOMOK_NETLOCK 2>/dev/null || true
+                "$ipt" -w -F JOMOK_NETLOCK 2>/dev/null || true
+                "$ipt" -w -X JOMOK_NETLOCK 2>/dev/null || true
+            done
+            echo "Netlock: semua aturan dibersihkan."
+            ;;
+        block|unblock)
+            require_root "netlock $SUB"
+            [ -z "$PKG" ] && { echo "Usage: jomok-oc netlock $SUB <package>" >&2; exit 1; }
+            UID_VAL=$(get_pkg_uid "$PKG")
+            [ -z "$UID_VAL" ] && { echo "Package tidak ditemukan: $PKG" >&2; exit 1; }
+            ensure_netlock_chain
+            for ipt in iptables ip6tables; do
+                "$ipt" -w -D JOMOK_NETLOCK -m owner --uid-owner "$UID_VAL" -j REJECT 2>/dev/null || true
+                "$ipt" -w -D JOMOK_NETLOCK -m owner --uid-owner "$UID_VAL" -j DROP 2>/dev/null || true
+                if [ "$SUB" = "block" ]; then
+                    "$ipt" -w -A JOMOK_NETLOCK -m owner --uid-owner "$UID_VAL" -j REJECT
+                fi
+            done
+            echo "Netlock ${SUB}: $PKG (uid=$UID_VAL)"
+            ;;
+        allow-only)
+            require_root "netlock allow-only"
+            [ -z "$PKG" ] && { echo "Usage: jomok-oc netlock allow-only <package>" >&2; exit 1; }
+            UID_VAL=$(get_pkg_uid "$PKG")
+            [ -z "$UID_VAL" ] && { echo "Package tidak ditemukan: $PKG" >&2; exit 1; }
+            ensure_netlock_chain
+            for ipt in iptables ip6tables; do
+                "$ipt" -w -F JOMOK_NETLOCK
+                "$ipt" -w -A JOMOK_NETLOCK -m owner --uid-owner 0:9999 -j RETURN
+                "$ipt" -w -A JOMOK_NETLOCK -m owner --uid-owner "$UID_VAL" -j RETURN
+                "$ipt" -w -A JOMOK_NETLOCK -j REJECT
+            done
+            echo "Netlock allow-only: hanya sistem (<10000) & $PKG (uid=$UID_VAL) diizinkan."
+            ;;
+        *)
+            echo "Usage: jomok-oc netlock [status|block <pkg>|unblock <pkg>|allow-only <pkg>|reset]"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_charge() {
+    SUB="${1:-status}"
+    VAL="$2"
+    BAT="/sys/class/power_supply/battery"
+    case "$SUB" in
+        status)
+            CAP=$(cat "$BAT/capacity" 2>/dev/null)
+            STS=$(cat "$BAT/status" 2>/dev/null)
+            SUSP=$(cat "$BAT/input_suspend" 2>/dev/null || echo "N/A")
+            EN=$(cat "$BAT/charging_enabled" 2>/dev/null || cat "$BAT/battery_charging_enabled" 2>/dev/null || echo "N/A")
+            echo "Battery=${CAP}% Status=${STS} input_suspend=${SUSP} charging_enabled=${EN}"
+            echo "Limit config: $(cat /data/local/tmp/jomok_charge_limit 2>/dev/null || echo 'unset')"
+            ;;
+        hold)
+            require_root "charge hold"
+            [ -w "$BAT/input_suspend" ] && echo 1 > "$BAT/input_suspend"
+            [ -w "$BAT/charging_enabled" ] && echo 0 > "$BAT/charging_enabled"
+            [ -w "$BAT/battery_charging_enabled" ] && echo 0 > "$BAT/battery_charging_enabled"
+            echo "Charging Hold: AKTIF (pengisian dijeda)."
+            ;;
+        resume)
+            require_root "charge resume"
+            [ -w "$BAT/input_suspend" ] && echo 0 > "$BAT/input_suspend"
+            [ -w "$BAT/charging_enabled" ] && echo 1 > "$BAT/charging_enabled"
+            [ -w "$BAT/battery_charging_enabled" ] && echo 1 > "$BAT/battery_charging_enabled"
+            echo "Charging Hold: NONAKTIF (pengisian normal)."
+            ;;
+        limit)
+            [ -z "$VAL" ] && VAL=80
+            lineage_set system charging_control_enabled 1
+            lineage_set system charging_control_charging_limit "$VAL"
+            mkdir -p /data/local/tmp 2>/dev/null || true
+            echo "$VAL" > /data/local/tmp/jomok_charge_limit 2>/dev/null || true
+            echo "Smart Charging Limit disetel ke ${VAL}% (JomokOS Charging Control + daemon limit)."
+            ;;
+        *)
+            echo "Usage: jomok-oc charge [status|hold|resume|limit <pct>]"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_xmode() {
+    SUB="${1:-on}"
+    require_root "xmode"
+    case "$SUB" in
+        on)
+            sync
+            echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+            settings put global heads_up_notifications_enabled 0 2>/dev/null || true
+            echo "0 0 0 0" > /proc/sys/kernel/printk 2>/dev/null || true
+            stop logd 2>/dev/null || true
+            echo "X-Mode AKTIF: cache dibersihkan, heads-up & logd/printk dijeda."
+            ;;
+        off)
+            start logd 2>/dev/null || true
+            echo "4 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
+            settings put global heads_up_notifications_enabled 1 2>/dev/null || true
+            echo "X-Mode NONAKTIF: heads-up & logd dipulihkan."
+            ;;
+        *)
+            echo "Usage: jomok-oc xmode [on|off]"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_game() {
+    PKG="$1"
+    ACTION="$2"
+    ARG="$3"
+    if [ -z "$PKG" ] || [ -z "$ACTION" ]; then
+        echo "Usage: jomok-oc game <pkg> [downscale <0.75|0.85|disable>|fps <60|90|120|disable>|angle <on|off>|compile]"
+        exit 1
+    fi
+    case "$ACTION" in
+        downscale)
+            [ -z "$ARG" ] && ARG="0.75"
+            cmd game set --downscale "$ARG" "$PKG"
+            ;;
+        fps)
+            [ -z "$ARG" ] && ARG="120"
+            cmd game set --fps "$ARG" "$PKG"
+            ;;
+        angle)
+            CUR_PKGS="$(settings get global angle_gl_driver_selection_pkgs 2>/dev/null)"
+            CUR_VALS="$(settings get global angle_gl_driver_selection_values 2>/dev/null)"
+            [ "$CUR_PKGS" = "null" ] && CUR_PKGS=""
+            [ "$CUR_VALS" = "null" ] && CUR_VALS=""
+            if [ "$ARG" = "on" ]; then
+                NEW_P=""; NEW_V=""; FOUND=0
+                OLD_IFS="$IFS"; IFS=","
+                i=0
+                for p in $CUR_PKGS; do
+                    i=$((i + 1))
+                    v="$(echo "$CUR_VALS" | awk -F',' -v idx="$i" '{print $idx}')"
+                    [ "$p" = "$PKG" ] && { v="angle"; FOUND=1; }
+                    NEW_P="${NEW_P:+${NEW_P},}${p}"
+                    NEW_V="${NEW_V:+${NEW_V},}${v}"
+                done
+                IFS="$OLD_IFS"
+                if [ "$FOUND" -eq 0 ]; then
+                    NEW_P="${NEW_P:+${NEW_P},}${PKG}"
+                    NEW_V="${NEW_V:+${NEW_V},}angle"
+                fi
+                settings put global angle_gl_driver_selection_pkgs "$NEW_P"
+                settings put global angle_gl_driver_selection_values "$NEW_V"
+                echo "ANGLE driver diaktifkan untuk $PKG"
+            else
+                settings delete global angle_gl_driver_selection_pkgs 2>/dev/null || true
+                settings delete global angle_gl_driver_selection_values 2>/dev/null || true
+                echo "ANGLE driver direset ke default."
+            fi
+            ;;
+        compile)
+            cmd package compile -m speed -f "$PKG"
+            ;;
+        *)
+            echo "Unknown game action: $ACTION" >&2
+            exit 1
+            ;;
+    esac
+}
+
+cmd_aot_games() {
+    LIST="/data/local/tmp/jomok_games.list"
+    if [ -s "$LIST" ]; then
+        while IFS= read -r pkg; do
+            [ -z "$pkg" ] && continue
+            echo "AOT speed compile: $pkg"
+            cmd package compile -m speed "$pkg"
+        done < "$LIST"
+    else
+        echo "Compiling 3rd-party game/heavy apps with dex2oat speed..."
+        for pkg in $(pm list packages -3 2>/dev/null | sed 's/^package://'); do
+            case "$pkg" in
+                *game*|*mobilelegends*|*pubg*|*tencent*|*mihoyo*|*hoyoverse*|*garena*|*roblox*|*minecraft*|*supercell*|*ea.*|*gameloft*|*ppsspp*|*dolphin*|*aethersx2*|*nethersx2*|*winlator*)
+                    echo " -> $pkg"
+                    cmd package compile -m speed "$pkg"
+                    ;;
+            esac
+        done
+    fi
+}
+
+cmd_desktop() {
+    SUB="${1:-status}"
+    case "$SUB" in
+        status)
+            echo "freeform=$(settings get global enable_freeform_support 2>/dev/null) resizable=$(settings get global force_resizable_activities 2>/dev/null) multiwin=$(settings get global enable_non_resizable_multi_window 2>/dev/null) ext_desk=$(settings get global development_force_desktop_mode_on_external_displays 2>/dev/null)"
+            ;;
+        on)
+            settings put global enable_freeform_support 1
+            settings put global force_resizable_activities 1
+            settings put global enable_non_resizable_multi_window 1
+            settings put global development_force_desktop_mode_on_external_displays 1
+            if [ "$(id -u)" -eq 0 ]; then
+                setprop persist.wm.debug.desktop_experience_devopts true 2>/dev/null || true
+                setprop persist.wm.debug.desktop_use_window_shadows true 2>/dev/null || true
+                setprop persist.wm.debug.desktop_mode_density_enabled true 2>/dev/null || true
+            fi
+            echo "Desktop Mode & Freeform Windowing DIAKTIFKAN (reboot/re-plug display disarankan)."
+            ;;
+        off)
+            settings put global enable_freeform_support 0
+            settings put global development_force_desktop_mode_on_external_displays 0
+            if [ "$(id -u)" -eq 0 ]; then
+                setprop persist.wm.debug.desktop_experience_devopts false 2>/dev/null || true
+            fi
+            echo "Desktop Mode DINONAKTIFKAN."
+            ;;
+        *)
+            echo "Usage: jomok-desktop [status|on|off]"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_deskcast() {
+    SUB="${1:-status}"
+    case "$SUB" in
+        prep|wifi-adb)
+            cmd_desktop on
+            if [ "$SUB" = "wifi-adb" ]; then
+                require_root "deskcast wifi-adb"
+                setprop service.adb.tcp.port 5555
+                stop adbd
+                start adbd
+                echo "Wi-Fi ADB aktif di port 5555."
+            fi
+            ;;
+    esac
+    IP_ADDR="$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)"
+    echo "=== JomokOS Deskcast (scrcpy) ==="
+    echo "Di PC/Laptop (dengan scrcpy terpasang), jalankan:"
+    echo "  USB : scrcpy --new-display=1920x1080/240 --mouse=sdk --keyboard=sdk"
+    [ -n "$IP_ADDR" ] && echo "  WiFi: adb connect ${IP_ADDR}:5555 && scrcpy -s ${IP_ADDR}:5555 --new-display=1920x1080/240"
+}
+
+cmd_color() {
+    SUB="${1:-status}"
+    DC_NODE="$(find_dc_node 2>/dev/null || true)"
+    case "$SUB" in
+        status)
+            echo "color_saturation=$(getprop persist.sys.sf.color_saturation) native_mode=$(getprop persist.sys.sf.native_mode)"
+            [ -n "$DC_NODE" ] && echo "dc_mode node ($DC_NODE) = $(cat "$DC_NODE" 2>/dev/null)" || echo "dc_mode node: tidak tersedia di driver panel ini"
+            ;;
+        srgb)
+            require_root "color srgb"
+            setprop persist.sys.sf.color_saturation 1.0 2>/dev/null || true
+            service call SurfaceFlinger 1022 f 1.0 >/dev/null 2>&1 || true
+            echo "OLED Color: sRGB Natural (1.0)"
+            ;;
+        saturated)
+            require_root "color saturated"
+            setprop persist.sys.sf.color_saturation 1.18 2>/dev/null || true
+            service call SurfaceFlinger 1022 f 1.18 >/dev/null 2>&1 || true
+            echo "OLED Color: Vivid/Scout Saturation (1.18)"
+            ;;
+        dc-on|dc-off)
+            require_root "color $SUB"
+            [ -z "$DC_NODE" ] && { echo "Kernel dc_mode sysfs tidak tersedia." >&2; exit 1; }
+            VAL=1
+            [ "$SUB" = "dc-off" ] && VAL=0
+            echo "$VAL" > "$DC_NODE"
+            echo "DC Dimming ($DC_NODE) = $VAL"
+            ;;
+        *)
+            echo "Usage: jomok-oc color [status|srgb|saturated|dc-on|dc-off]"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_nav() {
+    SUB="${1:-status}"
+    case "$SUB" in
+        status)
+            echo "nav_hint=$(lineage_get system navigation_bar_hint) back_left=$(settings get secure back_gesture_inset_scale_left 2>/dev/null) back_right=$(settings get secure back_gesture_inset_scale_right 2>/dev/null) palm=$(cat /sys/class/touch/touch_dev/palm_sensor 2>/dev/null || echo N/A)"
+            ;;
+        pill-off) lineage_set system navigation_bar_hint 0; echo "Navigation pill disembunyikan." ;;
+        pill-on) lineage_set system navigation_bar_hint 1; echo "Navigation pill ditampilkan." ;;
+        back-lock)
+            settings put secure back_gesture_inset_scale_left 0
+            settings put secure back_gesture_inset_scale_right 0
+            [ -w /sys/class/touch/touch_dev/palm_sensor ] && echo 1 > /sys/class/touch/touch_dev/palm_sensor 2>/dev/null || true
+            echo "Gaming Back-Gesture Lock & Palm Rejection AKTIF."
+            ;;
+        back-unlock)
+            settings put secure back_gesture_inset_scale_left 1.0
+            settings put secure back_gesture_inset_scale_right 1.0
+            echo "Back-Gesture dipulihkan normal."
+            ;;
+        narrow-back) cmd overlay enable com.android.internal.systemui.navbar.gestural_narrow_back ;;
+        wide-back) cmd overlay enable com.android.internal.systemui.navbar.gestural_wide_back ;;
+        extra-wide-back) cmd overlay enable com.android.internal.systemui.navbar.gestural_extra_wide_back ;;
+        normal-back) cmd overlay enable com.android.internal.systemui.navbar.gestural ;;
+        *)
+            echo "Usage: jomok-oc nav [status|pill-on|pill-off|back-lock|back-unlock|narrow-back|wide-back|extra-wide-back|normal-back]"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_mouse() {
+    SUB="${1:-status}"
+    case "$SUB" in
+        status) echo "mouse_pointer_acceleration_enabled=$(settings get secure mouse_pointer_acceleration_enabled 2>/dev/null)" ;;
+        raw) settings put secure mouse_pointer_acceleration_enabled 0; echo "Raw Mouse Input (1:1 flat tracking) AKTIF." ;;
+        accel) settings put secure mouse_pointer_acceleration_enabled 1; echo "Mouse acceleration AKTIF." ;;
+        *) echo "Usage: jomok-oc mouse [status|raw|accel]"; exit 1 ;;
+    esac
+}
+
+cmd_buttons() {
+    SUB="${1:-on}"
+    case "$SUB" in
+        on)
+            lineage_set system volbtn_music_controls 1
+            lineage_set system torch_long_press_power_gesture 1
+            echo "Button remaps AKTIF (Volume skip track + Power torch)."
+            ;;
+        off)
+            lineage_set system volbtn_music_controls 0
+            lineage_set system torch_long_press_power_gesture 0
+            echo "Button remaps DINONAKTIFKAN."
+            ;;
+        status)
+            echo "volbtn=$(lineage_get system volbtn_music_controls) torch_power=$(lineage_get system torch_long_press_power_gesture)"
+            ;;
+        *) echo "Usage: jomok-oc buttons [status|on|off]"; exit 1 ;;
+    esac
+}
+
+cmd_afk() {
+    SUB="${1:-status}"
+    BL="$(find_backlight_node 2>/dev/null || true)"
+    case "$SUB" in
+        status)
+            [ -n "$BL" ] && echo "Backlight ($BL) = $(cat "$BL" 2>/dev/null)" || echo "Backlight sysfs tidak ditemukan"
+            echo "stay_on_while_plugged_in=$(settings get global stay_on_while_plugged_in 2>/dev/null)"
+            ;;
+        on)
+            require_root "afk on"
+            settings put system screen_brightness_mode 0 2>/dev/null || true
+            settings put global stay_on_while_plugged_in 7 2>/dev/null || true
+            if [ -n "$BL" ]; then
+                mkdir -p /data/local/tmp 2>/dev/null || true
+                cat "$BL" > /data/local/tmp/jomok_afk_bl 2>/dev/null || true
+                echo 0 > "$BL" 2>/dev/null || true
+            fi
+            echo "AFK Dim Mode AKTIF (backlight=0, CPU tetap terjaga saat dicas)."
+            ;;
+        off)
+            require_root "afk off"
+            PREV=$(cat /data/local/tmp/jomok_afk_bl 2>/dev/null || echo 120)
+            [ "$PREV" -lt 20 ] 2>/dev/null && PREV=120
+            [ -n "$BL" ] && echo "$PREV" > "$BL" 2>/dev/null || true
+            settings put global stay_on_while_plugged_in 0 2>/dev/null || true
+            echo "AFK Dim Mode DINONAKTIFKAN (backlight dipulihkan ke $PREV)."
+            ;;
+        *) echo "Usage: jomok-oc afk [status|on|off]"; exit 1 ;;
+    esac
+}
+
+cmd_ssh() {
+    SUB="${1:-status}"
+    case "$SUB" in
+        status)
+            ps -A 2>/dev/null | grep -q "[s]shd" && echo "OpenSSH sshd: RUNNING" || echo "OpenSSH sshd: STOPPED"
+            ls -l /data/ssh/authorized_keys 2>/dev/null || echo "Note: tambahkan pubkey PC ke /data/ssh/authorized_keys"
+            ;;
+        init|start)
+            require_root "ssh $SUB"
+            mkdir -p /data/ssh/empty
+            chmod 750 /data/ssh
+            chmod 600 /data/ssh/empty
+            nohup /product/bin/start-ssh >/dev/null 2>&1 &
+            echo "OpenSSH daemon dimulai (/product/bin/start-ssh)."
+            ;;
+        stop)
+            require_root "ssh stop"
+            pkill -x sshd 2>/dev/null || true
+            echo "OpenSSH daemon dihentikan."
+            ;;
+        *) echo "Usage: jomok-oc ssh [status|init|start|stop]"; exit 1 ;;
+    esac
+}
+
+cmd_apply_defaults() {
+    echo "Menerapkan preset JomokOS Optimal Defaults..."
+    cmd overlay enable com.android.theme.color.black 2>/dev/null || true
+    ime enable com.android.inputmethod.latin.jomokboard/com.android.inputmethod.latin.LatinIME 2>/dev/null || true
+    ime set com.android.inputmethod.latin.jomokboard/com.android.inputmethod.latin.LatinIME 2>/dev/null || true
+    appops set org.jomokos.gamespace SYSTEM_ALERT_WINDOW allow 2>/dev/null || true
+    appops set org.jomokos.gamespace GET_USAGE_STATS allow 2>/dev/null || true
+    am start-foreground-service -n org.jomokos.gamespace/.GameMonitorService 2>/dev/null || true
+    settings put global window_animation_scale 0.25
+    settings put global transition_animation_scale 0.25
+    settings put global animator_duration_scale 0.25
+    cmd_mouse raw
+    cmd_buttons on
+    cmd_charge limit 80
+    cmd_desktop on
+    echo "Selesai! JomokBoard IME, JomokGameSpace FPS/Game Mode, Tema AMOLED Pitch Black, animasi 0.25x, Raw Mouse, Remap Tombol, Limit Cas 80%, & Freeform/Desktop aktif."
+}
+
+cmd_daemon() {
+    require_root "daemon"
+    INT="${1:-5}"
+    BAT="/sys/class/power_supply/battery"
+    PROF_FILE="/data/local/tmp/jomok_profiles.conf"
+    LIM_FILE="/data/local/tmp/jomok_charge_limit"
+    LAST_MODE=""
+    echo "JomokOS Thermal, Charge & Per-App Daemon dimulai (interval=${INT}s)..."
+    while true; do
+        TEMP=$(cat "$BAT/temp" 2>/dev/null || echo 350)
+        CAP=$(cat "$BAT/capacity" 2>/dev/null || echo 50)
+        if [ -s "$LIM_FILE" ]; then
+            LIM=$(cat "$LIM_FILE" 2>/dev/null || echo 80)
+            if [ "$CAP" -ge "$LIM" ] 2>/dev/null; then
+                [ -w "$BAT/input_suspend" ] && echo 1 > "$BAT/input_suspend" 2>/dev/null || true
+            elif [ "$CAP" -le $((LIM - 3)) ] 2>/dev/null; then
+                [ -w "$BAT/input_suspend" ] && echo 0 > "$BAT/input_suspend" 2>/dev/null || true
+            fi
+        fi
+
+        DESIRED=""
+        if [ -s "$PROF_FILE" ]; then
+            TOP_PKG="$(dumpsys window displays 2>/dev/null | awk '/mCurrentFocus=/{print $NF}' | tr -d '{}' | cut -d/ -f1 | tail -n1)"
+            [ -n "$TOP_PKG" ] && DESIRED="$(awk -v p="$TOP_PKG" '$1==p{print $2; exit}' "$PROF_FILE" 2>/dev/null)"
+        fi
+
+        if [ "$TEMP" -ge 450 ] 2>/dev/null; then
+            DESIRED="stock"
+        elif [ "$TEMP" -ge 430 ] 2>/dev/null && [ "$DESIRED" = "extreme" ]; then
+            DESIRED="oc"
+        fi
+
+        if [ -n "$DESIRED" ] && [ "$DESIRED" != "$LAST_MODE" ]; then
+            apply_profile "$DESIRED" >/dev/null 2>&1 || true
+            LAST_MODE="$DESIRED"
+        fi
+        sleep "$INT"
+    done
+}
+
+cmd_hw_audit() {
+    echo "=== JomokOS Kernel & Hardware Capabilities ==="
+    echo "Filesystems : $(tr '\n' ' ' < /proc/filesystems 2>/dev/null | sed 's/nodev //g')"
+    echo "TCP Cong    : $(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null)"
+    echo "ZRAM Algos  : $(cat /sys/block/zram0/comp_algorithm 2>/dev/null)"
+    echo "/dev/uinput : $(ls -l /dev/uinput 2>/dev/null || echo 'absent')"
+    echo "Keylayouts  : Switch=$(ls /system/usr/keylayout/Vendor_057e* 2>/dev/null | wc -l) Sony=$(ls /system/usr/keylayout/Vendor_054c* 2>/dev/null | wc -l) Xbox=$(ls /system/usr/keylayout/Vendor_045e* 2>/dev/null | wc -l)"
+    echo "OpenSSH sshd: $(ls -l /product/bin/sshd 2>/dev/null || echo 'absent')"
+}
+
+case "$CMD" in
+    status) show_status ;;
+    stock|oc|extreme) apply_profile "$CMD"; show_status ;;
+    netlock) cmd_netlock "$@" ;;
+    charge) cmd_charge "$@" ;;
+    xmode) cmd_xmode "$@" ;;
+    game) cmd_game "$@" ;;
+    aot-games) cmd_aot_games ;;
+    desktop) cmd_desktop "$@" ;;
+    deskcast) cmd_deskcast "$@" ;;
+    color) cmd_color "$@" ;;
+    nav) cmd_nav "$@" ;;
+    mouse) cmd_mouse "$@" ;;
+    buttons) cmd_buttons "$@" ;;
+    afk) cmd_afk "$@" ;;
+    ssh) cmd_ssh "$@" ;;
+    daemon) cmd_daemon "$@" ;;
+    apply-defaults) cmd_apply_defaults ;;
+    hw-audit) cmd_hw_audit ;;
+    *)
+        cat <<'EOF'
+JomokOS Controller (topaz)
+Usage: jomok-oc <command> [args]
+  status | stock | oc | extreme
+  netlock [status|block <pkg>|unblock <pkg>|allow-only <pkg>|reset]
+  charge [status|hold|resume|limit <pct>]
+  xmode [on|off]
+  game <pkg> [downscale <0.75|0.85|disable>|fps <60|90|120>|angle <on|off>|compile]
+  aot-games
+  desktop [status|on|off]
+  deskcast [status|prep|wifi-adb]
+  color [status|srgb|saturated|dc-on|dc-off]
+  nav [status|pill-on|pill-off|back-lock|back-unlock|narrow-back|wide-back|extra-wide-back|normal-back]
+  mouse [status|raw|accel]
+  buttons [status|on|off]
+  afk [status|on|off]
+  ssh [status|init|start|stop]
+  daemon [interval_sec]
+  apply-defaults | hw-audit
+EOF
+        exit 1
+        ;;
+esac

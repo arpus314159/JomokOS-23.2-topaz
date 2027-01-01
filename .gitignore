@@ -1,2 +1,20 @@
+# Secrets & signing keys (generate locally via openssl genrsa -out configs/testkey_rsa4096.pem 4096)
+configs/testkey_rsa4096.pem
+*.pem
+*.pk8
+
+# Large ROM images, build outputs & upstream archives (host flashable zip on GitHub Releases)
+upstream/
+work/
+out/
+*.img
+*.img.zst
+
+# Toolchains, build artifacts & logs
+.venv/
+jomok-gamespace/rust/target/
+__pycache__/
+*.pyc
+*.idsig
 *.log
 *.bak

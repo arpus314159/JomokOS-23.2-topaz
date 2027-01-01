@@ -1,0 +1,98 @@
+{
+  "system": {
+    "path": "/system/build.prop",
+    "props": {
+      "ro.build.display.id": "JomokOS",
+      "ro.build.flavor": "jomokos_topaz-userdebug",
+      "ro.modversion": "JomokOS",
+      "persist.traced.enable": "0",
+      "persist.traced_perf.enable": "0",
+      "persist.heapprofd.enable": "0",
+      "persist.profcollectd.enabled": "false",
+      "debug.atrace.tags.enableflags": "0",
+      "persist.logd.size": "65536",
+      "persist.debug.wfd.enable": "0",
+      "persist.sys.wfd.virtual": "0",
+      "ro.kernel.android.checkjni": "0",
+      "dalvik.vm.checkjni": "false",
+      "dalvik.vm.minidebuginfo": "false",
+      "dalvik.vm.dex2oat-minidebuginfo": "false",
+      "dalvik.vm.usap_pool_enabled": "true",
+      "dalvik.vm.usap_pool_size_max": "4",
+      "dalvik.vm.usap_pool_size_min": "2",
+      "dalvik.vm.usap_pool_refill_delay_ms": "1000",
+      "dalvik.vm.dex2oat-threads": "8",
+      "dalvik.vm.boot-dex2oat-threads": "8",
+      "pm.dexopt.bg-dexopt": "speed",
+      "pm.dexopt.ab-ota": "speed",
+      "pm.dexopt.shared": "speed",
+      "pm.dexopt.install": "speed-profile",
+      "ro.surface_flinger.game_default_frame_rate_override": "120",
+      "ro.surface_flinger.max_frame_buffer_acquired_buffers": "3",
+      "ro.lmk.kill_timeout_ms": "50",
+      "ro.lmk.psi_partial_stall_ms": "70",
+      "ro.lmk.psi_complete_stall_ms": "400",
+      "ro.lmk.thrashing_limit": "80",
+      "ro.config.avoid_gfx_accel": "false",
+      "windowsmgr.max_events_per_sec": "240",
+      "ro.min_pointer_dur": "8",
+      "touch.pressure.scale": "0.001",
+      "ro.hwui.use_vulkan": "true",
+      "debug.hwui.renderer": "skiavk",
+      "ro.surface_flinger.use_content_detection_for_refresh_rate": "true",
+      "persist.device_config.lmkd_native.swap_free_low_percentage": "15",
+      "persist.device_config.lmkd_native.thrashing_limit": "80",
+      "persist.device_config.lmkd_native.thrashing_limit_decay": "10",
+      "persist.device_config.lmkd_native.swap_util_max": "95",
+      "persist.device_config.lmkd_native.psi_partial_stall_ms": "70",
+      "persist.device_config.lmkd_native.psi_complete_stall_ms": "400",
+      "persist.bluetooth.sbc_hd_higher_bitrate": "1",
+      "profiler.force_disable_err_rpt": "1",
+      "profiler.force_disable_ulog": "1",
+      "ro.config.nocheckin": "1"
+    }
+  },
+  "product": {
+    "path": "/etc/build.prop",
+    "props": {
+      "ro.build.display.id": "JomokOS",
+      "ro.build.flavor": "jomokos_topaz-userdebug",
+      "ro.lineage.version": "JomokOS",
+      "ro.lineage.display.version": "JomokOS",
+      "ro.lineage.releasetype": "JomokOS",
+      "ro.lineagelegal.url": "https://jomokos.org/legal",
+      "ro.surface_flinger.supports_background_blur": "0",
+      "debug.hwui.renderer": "skiavk",
+      "debug.hwui.skia_tracing_enabled": "false",
+      "debug.renderengine.skia_tracing_enabled": "false",
+      "persist.sys.perf.scroll_opt": "true",
+      "persist.wm.debug.desktop_use_window_shadows": "true"
+    }
+  },
+  "vendor": {
+    "path": "/build.prop",
+    "props": {
+      "aaudio.mmap_policy": "2",
+      "aaudio.mmap_exclusive_policy": "2",
+      "aaudio.hw_burst_min_usec": "2000",
+      "vendor.audio.feature.deepbuffer_as_primary.enable": "false",
+      "vendor.audio.adm.buffering.ms": "2",
+      "debug.sf.set_idle_timer_ms": "800",
+      "ro.surface_flinger.set_touch_timer_ms": "400",
+      "debug.sf.latch_unsignaled": "1",
+      "debug.sf.auto_latch_unsignaled": "1",
+      "debug.sf.enable_gl_backpressure": "0",
+      "ro.hwui.use_vulkan": "true",
+      "persist.vendor.qcom.bluetooth.aac_vbr_ctl.enabled": "true",
+      "persist.bluetooth.a2dp_offload.cap": "sbc-aac-aptx-aptxhd-ldac",
+      "persist.vendor.bt.a2dp_offload_cap": "sbc-aptx-aptxtws-aptxhd-aac-ldac"
+    }
+  },
+  "system_ext": {
+    "path": "/etc/build.prop",
+    "props": {
+      "ro.build.display.id": "JomokOS",
+      "ro.build.flavor": "jomokos_topaz-userdebug"
+    }
+  }
+}
